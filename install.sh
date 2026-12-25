@@ -153,6 +153,8 @@ systemctl daemon-reload
 systemctl stop reloop-sender.service 2>/dev/null || true
 systemctl enable --now reloop-sender.socket reloop-sender-retry.timer reloop-sender-daily.timer ||
 	fail "Ports 443 and 587 must be free. See: ss -ltnp"
+# enable --now can report success although the socket could not listen.
+systemctl is-active --quiet reloop-sender.socket || fail "Ports 443 and 587 must be free. See: ss -ltnp"
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
 	ufw allow 443/tcp >/dev/null && ufw allow 587/tcp >/dev/null
 fi
