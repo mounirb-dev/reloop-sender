@@ -1,0 +1,122 @@
+name: Reloop sender
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: reloop-sender
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update -q && sudo apt-get install -yq musl-tools
+      - name: Build
+        run: |
+          cargo test --locked
+          cargo build --release --locked --target "$TARGET"
+          mkdir -p target/release out
+          cp "target/$TARGET/release/reloop-sender" target/release/
+      - name: Test the program itself
+        run: |
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install aiosmtpd dkimpy
+          /tmp/venv/bin/python tests/e2e.py -v
+          sudo bash tests/firewall.sh
+      - name: Name it
+        working-directory: out
+        run: |
+          cp ../target/release/reloop-sender "reloop-sender-${{ matrix.arch }}"
+          cp ../firewall.sh ../certificate.sh .
+          sha256sum "reloop-sender-${{ matrix.arch }}" > "reloop-sender-${{ matrix.arch }}.sha256"
+      - name: Install it as on a real server
+        run: |
+          trap 'sudo journalctl -b --no-pager -n 80 -u "reloop-sender*"; systemctl status --no-pager "reloop-sender*" | head -60' ERR
+          # No public name here: nothing to ask Let's Encrypt for.
+          echo SENDER_ACME_DIRECTORY=https://127.0.0.1:1/dir | sudo tee /etc/reloop-sender.env > /dev/null
+          sudo SENDER_WAIT=4 SENDER_FILES="file://$PWD/out" sh install.sh send.example.com example.com | sed 's/rs_[0-9a-f]*/rs_…/'
+          sudo reloop-sender domain list | grep -x example.com
+          # No public name here, so no certificate from Let's Encrypt.
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=send.example.com -keyout key.pem -out cert.pem 2> /dev/null
+          sudo install -o reloop-sender -m 600 key.pem cert.pem /var/lib/reloop-sender/
+          printf 'SENDER_TLS_CERT=%s\nSENDER_TLS_KEY=%s\n' /var/lib/reloop-sender/cert.pem /var/lib/reloop-sender/key.pem |
+            sudo tee -a /etc/reloop-sender.env > /dev/null
+          sudo systemctl stop reloop-sender.service
+          test "$(systemctl is-active reloop-sender.service)" = inactive
+          test "$(curl -sk https://127.0.0.1/health)" = ok
+          systemctl is-active reloop-sender.service
+          systemctl show reloop-sender.service -p MemoryCurrent
+          timeout 5 bash -c 'exec 3<> /dev/tcp/127.0.0.1/587; read -r line <&3; echo "$line"' | grep "^220 send.example.com"
+          sleep 45
+          test "$(systemctl is-active reloop-sender.service)" = inactive
+          test "$(systemctl show reloop-sender.service -p Result --value)" = success
+          sudo systemctl start reloop-sender-retry.service
+          sudo systemctl is-enabled reloop-sender.socket reloop-sender-retry.timer reloop-sender-daily.timer
+          # Updating keeps the settings and still answers.
+          sudo SENDER_WAIT=4 SENDER_FILES="file://$PWD/out" sh install.sh
+          sudo reloop-sender domain list | grep -x example.com
+          test "$(curl -sk https://127.0.0.1/health)" = ok
+          sudo grep -q SENDER_TLS_CERT /etc/reloop-sender.env
+          # The firewall, with a Reloop (.7) and a bot (.8) on a virtual network.
+          sudo ip netns add out
+          sudo ip link add rs0 type veth peer name rs1 netns out
+          sudo ip addr add 10.99.0.1/24 dev rs0 && sudo ip link set rs0 up
+          for n in 7 8; do sudo ip netns exec out ip addr add 10.99.0.$n/24 dev rs1; done
+          sudo ip netns exec out ip link set rs1 up
+          from() { sudo ip netns exec out curl -sk -m 5 --interface "10.99.0.$1" https://10.99.0.1/health || true; }
+          test "$(from 8)" = ok
+          sudo SENDER_WAIT=4 SENDER_SSH_PORT=22 SENDER_FILES="file://$PWD/out" sh install.sh send.example.com example.com 10.99.0.7
+          test "$(from 7)" = ok
+          test "$(from 8)" = ""
+          mail() { sudo ip netns exec out python3 -c "import socket; print(socket.create_connection(('10.99.0.1', 587), 3, ('10.99.0.$1', 0)).recv(3).decode())" 2> /dev/null || true; }
+          test "$(mail 7)" = 220
+          test "$(mail 8)" = ""
+          sudo systemctl restart reloop-sender-firewall.service
+          sudo reloop-sender firewall status | grep 10.99.0.7
+          # An update keeps it; turning it off lets everyone in again.
+          sudo SENDER_WAIT=4 SENDER_SSH_PORT=22 SENDER_FILES="file://$PWD/out" sh install.sh
+          test "$(from 8)" = ""
+          sudo reloop-sender firewall off
+          test "$(from 8)" = ok
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reloop-sender-${{ matrix.arch }}
+          path: out
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: out
+      - name: Replace the files install.sh downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view sender > /dev/null 2>&1 ||
+            gh release create sender --prerelease --target "$GITHUB_SHA" --title "Reloop sender" \
+              --notes "Latest build. See README.md."
+          gh release upload sender out/* --clobber
