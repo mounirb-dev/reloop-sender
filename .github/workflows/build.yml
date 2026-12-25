@@ -52,6 +52,9 @@ jobs:
       - name: Install it as on a real server
         run: |
           trap 'sudo journalctl -b --no-pager -n 80 -u "reloop-sender*"; systemctl status --no-pager "reloop-sender*" | head -60' ERR
+          # Some runners come with a web server; a mail server must have 443 free.
+          sudo ss -ltnp | grep -E ':(443|587) ' || true
+          sudo systemctl stop apache2 nginx 2> /dev/null || true
           # No public name here: nothing to ask Let's Encrypt for.
           echo SENDER_ACME_DIRECTORY=https://127.0.0.1:1/dir | sudo tee /etc/reloop-sender.env > /dev/null
           sudo SENDER_WAIT=4 SENDER_FILES="file://$PWD/out" sh install.sh send.example.com example.com | sed 's/rs_[0-9a-f]*/rs_…/'
